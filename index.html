@@ -7,7 +7,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
-  import { getDatabase, ref, query, limitToLast, orderByChild, onValue, update } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-database.js";
+  import { getDatabase, ref, query, limitToLast, orderByChild, onValue, update, set } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-database.js";
+  import { getMessaging, getToken, onMessage, isSupported } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyB9NL0E9WohYB-Z-71IPk1ceXdQC3WI-Oc",
@@ -132,6 +133,55 @@
       .sort((a, b) => (a.sentAt > b.sentAt ? -1 : 1));
     window.dispatchEvent(new CustomEvent('alerthistory:update', { detail: list }));
   });
+
+  /* 9. 브라우저 푸시 알림 (FCM 웹 푸시) */
+  const VAPID_KEY = "BLCJAbNvW2l7vD-16mFZ_uhJOorXmlOaWjaXp6ApE4IYY8_thKJe5JP2eoPN1uRaWqmmG3D-YRXbtu4jgwb8X38";
+
+  async function registerWebPush(askPermission) {
+    const setState = (s) => window.dispatchEvent(new CustomEvent('webpush:state', { detail: s }));
+    try {
+      if (!(await isSupported()) || !('serviceWorker' in navigator)) { setState('unsupported'); return; }
+
+      let perm = Notification.permission;
+      if (perm === 'default' && askPermission) perm = await Notification.requestPermission();
+      if (perm === 'denied')  { setState('denied'); return; }
+      if (perm !== 'granted') { setState('off'); return; }
+
+      const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+      const messaging = getMessaging(app);
+      const token = await getToken(messaging, { vapidKey: VAPID_KEY, serviceWorkerRegistration: swReg });
+      if (!token) { setState('off'); return; }
+
+      // 토큰을 RTDB에 저장 (Cloud Functions가 이 목록으로 발송)
+      await set(ref(db, `web_tokens/${token}`), {
+        deviceId:  deviceId || null,
+        userAgent: navigator.userAgent.slice(0, 200),
+        updatedAt: new Date().toISOString(),
+      });
+
+      // 대시보드를 보고 있을 때 온 알림 → 화면 안 토스트 + 시스템 알림
+      if (!window._webPushListening) {
+        window._webPushListening = true;
+        onMessage(messaging, (payload) => {
+          const d = payload.data || {};
+          window.dispatchEvent(new CustomEvent('webpush:message', { detail: d }));
+          swReg.showNotification(d.title || '알림', {
+            body: d.body || '',
+            tag:  d.alertType || 'alert',
+            requireInteraction: d.priority === 'urgent',
+            data: { url: location.href },
+          });
+        });
+      }
+      setState('on');
+    } catch (e) {
+      console.error('[WebPush] 등록 실패:', e);
+      setState('error');
+    }
+  }
+  window._registerWebPush = registerWebPush;
+  // 이미 허용된 브라우저면 접속할 때 조용히 토큰 갱신
+  registerWebPush(false);
 </script>
 <style>
   :root {
@@ -765,12 +815,30 @@
   <!-- 작은 카드 그리드 헤더 -->
   <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
     <p style="font-size:12px; color:var(--text-tertiary); margin:0;" id="editHint"></p>
+    <div style="display:flex; gap:6px;">
+    <button id="pushBtn" onclick="window._registerWebPush && window._registerWebPush(true)"
+      style="appearance:none; border:1px solid var(--border); background:var(--surface);
+             color:var(--text-secondary); border-radius:10px; padding:5px 12px;
+             font-size:12px; cursor:pointer; font-family:inherit;">
+      🔔 브라우저 알림 받기
+    </button>
     <button id="editBtn" onclick="toggleEditMode()"
       style="appearance:none; border:1px solid var(--border); background:var(--surface);
              color:var(--text-secondary); border-radius:10px; padding:5px 14px;
              font-size:12px; cursor:pointer; font-family:inherit;">
       편집
     </button>
+    </div>
+  </div>
+  <div id="pushToast" role="status" aria-live="assertive"
+    style="display:none; position:fixed; left:50%; top:16px; transform:translateX(-50%);
+           z-index:9999; max-width:min(420px, calc(100vw - 32px)); width:100%;
+           background:var(--surface); color:var(--text-primary); border:1px solid var(--border);
+           border-left:4px solid #E24B4A; border-radius:12px; padding:12px 14px;
+           box-shadow:0 8px 24px rgba(0,0,0,.18); cursor:pointer;"
+    onclick="this.style.display='none'">
+    <p id="pushToastTitle" style="margin:0 0 4px; font-size:14px; font-weight:700;"></p>
+    <p id="pushToastBody"  style="margin:0; font-size:13px; color:var(--text-secondary); white-space:pre-line;"></p>
   </div>
 
   <!-- 작은 카드 그리드 -->
@@ -2764,6 +2832,37 @@ renderStages();
 renderTrend();
 renderWeekly();
 renderAlerts();
+
+/* ====== 브라우저 알림 버튼 상태 / 화면 안 토스트 ====== */
+window.addEventListener('webpush:state', (e) => {
+  const btn = document.getElementById('pushBtn');
+  if (!btn) return;
+  const map = {
+    on:          ['🔔 알림 켜짐', true],
+    off:         ['🔔 브라우저 알림 받기', false],
+    denied:      ['🔕 알림 차단됨', true],
+    unsupported: ['🔕 알림 미지원 브라우저', true],
+    error:       ['⚠️ 알림 등록 실패 (다시 시도)', false],
+  };
+  const [label, disabled] = map[e.detail] || map.off;
+  btn.textContent = label;
+  btn.disabled = disabled;
+  btn.style.opacity = disabled && e.detail !== 'on' ? '0.6' : '1';
+  btn.title = e.detail === 'denied' ? '브라우저 주소창의 사이트 설정에서 알림을 허용해 주세요' : '';
+});
+
+let pushToastTimer = null;
+window.addEventListener('webpush:message', (e) => {
+  const d = e.detail || {};
+  const el = document.getElementById('pushToast');
+  if (!el) return;
+  document.getElementById('pushToastTitle').textContent = d.title || '알림';
+  document.getElementById('pushToastBody').textContent  = d.body || '';
+  el.style.borderLeftColor = d.priority === 'urgent' ? '#E24B4A' : (d.priority === 'warning' ? '#E8A838' : '#1D9E75');
+  el.style.display = 'block';
+  clearTimeout(pushToastTimer);
+  if (d.priority !== 'urgent') pushToastTimer = setTimeout(() => { el.style.display = 'none'; }, 8000);
+});
 </script>
 </body>
 </html>
