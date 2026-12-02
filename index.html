@@ -147,7 +147,9 @@
       if (perm === 'denied')  { setState('denied'); return; }
       if (perm !== 'granted') { setState('off'); return; }
 
-      const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+      // 등록 직후엔 서비스 워커가 아직 '설치 중'이라 구독이 실패함 → 활성화될 때까지 대기
+      await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+      const swReg = await navigator.serviceWorker.ready;
       const messaging = getMessaging(app);
       const token = await getToken(messaging, { vapidKey: VAPID_KEY, serviceWorkerRegistration: swReg });
       if (!token) { setState('off'); return; }
